@@ -1,8 +1,12 @@
-# CANable-MKS Bootloader Tool v1.8
+# CANable-MKS Bootloader Tool v1.9
 
 This Windows utility enters the STM32 ROM bootloader by sending `DFU_DETACH`,
 then uses **STM32CubeProgrammer CLI** to download and verify the firmware and
 to run `GO 0x08000000` to start the application.
+
+The UI keeps a progress bar visible during flashing, shows the percentage on
+the right, and displays the current USB connection mode (normal firmware or
+STM32 Bootloader).
 
 The CLI is expected at:
 
@@ -23,7 +27,7 @@ STM32CubeProgrammer to be installed. The normal firmware interface
 
 ```powershell
 dotnet build .\tools\CanableBootloaderTool\CanableBootloaderTool.csproj `
-  -c Release -o .\build\CanableBootloaderTool_1.8_restored
+  -c Release -o .\build\CanableBootloaderTool_1.9
 ```
 
 ## Release tagging
@@ -32,8 +36,8 @@ This directory is an independent git repository. After committing a release,
 create an annotated tag so the exact source state is recoverable:
 
 ```powershell
-git tag -a v1.8 -m "CANableBootloaderTool v1.8"
-git push origin v1.8
+git tag -a v1.9 -m "CANableBootloaderTool v1.9"
+git push origin v1.9
 ```
 
 The outer `candleLight_fw` repository tracks firmware only; tool versions are

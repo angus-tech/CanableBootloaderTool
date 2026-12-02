@@ -3,6 +3,7 @@ using System.Collections.Generic;
 using System.ComponentModel;
 using System.Drawing;
 using System.IO;
+using System.Threading.Tasks;
 using System.Windows.Forms;
 
 namespace CanableBootloaderTool;
@@ -29,6 +30,9 @@ internal sealed class MainForm : Form
 		Size = new Size(390, 28),
 		ReadOnly = true
 	};
+
+	private readonly ToolTip _firmwareTip = new ToolTip();
+	private string _firmwareFullPath = string.Empty;
 
 	private readonly Button _browseFirmware = new Button
 	{
@@ -59,18 +63,41 @@ internal sealed class MainForm : Form
 		Size = new Size(490, 38)
 	};
 
+	private readonly ProgressBar _progress = new ProgressBar
+	{
+		Location = new Point(20, 345),
+		Size = new Size(430, 22)
+	};
+
+	private readonly Label _progressPercent = new Label
+	{
+		AutoSize = false,
+		Location = new Point(455, 345),
+		Size = new Size(55, 22),
+		TextAlign = ContentAlignment.MiddleRight,
+		Text = "0%"
+	};
+
 	private readonly Label _status = new Label
 	{
 		AutoSize = false,
-		Location = new Point(20, 345),
+		Location = new Point(20, 380),
 		Size = new Size(490, 55),
 		Text = "正在查找 CANable-MKS..."
 	};
 
+	private readonly Label _connection = new Label
+	{
+		AutoSize = false,
+		Location = new Point(20, 435),
+		Size = new Size(490, 25),
+		Text = "当前连接：未检测到设备"
+	};
+
 	public MainForm()
 	{
-		Text = "CANable-MKS Bootloader 工具 v1.8";
-		ClientSize = new Size(530, 415);
+		Text = "CANable-MKS Bootloader 工具 v1.9";
+		ClientSize = new Size(530, 475);
 		FormBorderStyle = FormBorderStyle.FixedDialog;
 		MaximizeBox = false;
 		StartPosition = FormStartPosition.CenterScreen;
@@ -85,21 +112,25 @@ internal sealed class MainForm : Form
 		{
 			AutoSize = false,
 			Location = new Point(20, 48),
-			Size = new Size(490, 55),
+			Size = new Size(490, 38),
 			Text = "选择固件后可通过 STM32 Bootloader 刷写；完成后点击“正常启动”。"
 		});
 		Controls.Add(new Label
 		{
-			AutoSize = true,
-			Location = new Point(20, 101),
+			AutoSize = false,
+			Location = new Point(20, 92),
+			Size = new Size(60, 20),
+			TextAlign = ContentAlignment.MiddleLeft,
 			Text = "设备："
 		});
 		Controls.Add(_devices);
 		Controls.Add(_refresh);
 		Controls.Add(new Label
 		{
-			AutoSize = true,
+			AutoSize = false,
 			Location = new Point(20, 151),
+			Size = new Size(60, 20),
+			TextAlign = ContentAlignment.MiddleLeft,
 			Text = "固件："
 		});
 		Controls.Add(_firmwarePath);
@@ -107,7 +138,10 @@ internal sealed class MainForm : Form
 		Controls.Add(_enterBootloader);
 		Controls.Add(_flashFirmware);
 		Controls.Add(_startNormalBoot);
+		Controls.Add(_progress);
+		Controls.Add(_progressPercent);
 		Controls.Add(_status);
+		Controls.Add(_connection);
 		_refresh.Click += (object _, EventArgs _) =>
 		{
 			RefreshDevices();
@@ -144,7 +178,9 @@ internal sealed class MainForm : Form
 		};
 		if (openFileDialog.ShowDialog(this) == DialogResult.OK)
 		{
-			_firmwarePath.Text = openFileDialog.FileName;
+			_firmwareFullPath = openFileDialog.FileName;
+			_firmwarePath.Text = Path.GetFileName(openFileDialog.FileName);
+			_firmwareTip.SetToolTip(_firmwarePath, _firmwareFullPath);
 		}
 	}
 
@@ -175,6 +211,7 @@ internal sealed class MainForm : Form
 				_devices.SelectedIndex = 0;
 			}
 			_enterBootloader.Enabled = _devices.SelectedItem != null;
+			SetConnectionStatus(readOnlyList.Count, _devices.Items.Count);
 			MainForm mainForm = this;
 			string text2;
 			if (readOnlyList.Count > 0)
@@ -193,7 +230,7 @@ internal sealed class MainForm : Form
 		}
 	}
 
-	private void StartNormalBoot()
+	private async void StartNormalBoot()
 	{
 		try
 		{
@@ -220,7 +257,11 @@ internal sealed class MainForm : Form
 				_enterBootloader.Enabled = false;
 				SetStatus("正在请求 STM32 Bootloader 启动固件...", isError: false);
 				UsbDeviceFinder.StartApplicationWithCubeProgrammer();
-				SetStatus("STM32CubeProgrammer 已发送 GO 命令。设备应启动已刷写的固件。", isError: false);
+				bool running = await Task.Run(() => UsbDeviceFinder.WaitForCanableApplication());
+				RefreshDevices();
+				SetStatus(running
+					? "设备已退出 Bootloader 并启动 CANable 固件。"
+					: "STM32CubeProgrammer 已发送 GO 命令，但未检测到 CANable 固件。请点击“刷新”。", !running);
 			}
 		}
 		catch (Exception ex) when (ex is Win32Exception || ex is InvalidOperationException || ex is IOException)
@@ -235,9 +276,9 @@ internal sealed class MainForm : Form
 		}
 	}
 
-	private void FlashFirmware()
+	private async void FlashFirmware()
 	{
-		string text = _firmwarePath.Text;
+		string text = _firmwareFullPath;
 		if (string.IsNullOrWhiteSpace(text))
 		{
 			SetStatus("请先选择固件文件。", isError: true);
@@ -262,13 +303,30 @@ internal sealed class MainForm : Form
 				_enterBootloader.Enabled = false;
 				_startNormalBoot.Enabled = false;
 				SetStatus("正在刷写并校验固件，请勿拔出设备...", isError: false);
-				UsbDeviceFinder.FlashFirmwareWithCubeProgrammer(text);
+
+				var progress = new Progress<int>(percent =>
+				{
+					_progress.Style = ProgressBarStyle.Blocks;
+					_progress.MarqueeAnimationSpeed = 0;
+					_progress.Value = Math.Min(100, Math.Max(0, percent));
+					_progressPercent.Text = _progress.Value + "%";
+				});
+				_progress.Value = 0;
+				_progressPercent.Text = "0%";
+				_progress.Style = ProgressBarStyle.Marquee;
+				_progress.MarqueeAnimationSpeed = 30;
+
+				await Task.Run(() => UsbDeviceFinder.FlashFirmwareWithCubeProgrammer(text, progress));
 				SetStatus("固件刷写和校验完成。若设备仍在 DFU 模式，点击“正常启动”。", isError: false);
 			}
 		}
 		catch (Exception ex) when (ex is Win32Exception || ex is InvalidOperationException || ex is IOException)
 		{
 			SetStatus("固件刷写失败：" + ex.Message, isError: true);
+			_progress.Style = ProgressBarStyle.Blocks;
+			_progress.MarqueeAnimationSpeed = 0;
+			_progress.Value = 0;
+			_progressPercent.Text = "0%";
 		}
 		finally
 		{
@@ -280,7 +338,7 @@ internal sealed class MainForm : Form
 		}
 	}
 
-	private void EnterBootloader()
+	private async void EnterBootloader()
 	{
 		if (!(_devices.SelectedItem is DeviceEntry deviceEntry) || MessageBox.Show(deviceEntry.Name + "\n\n设备将断开 CAN 并重启进入 STM32 Bootloader。继续吗？", "确认进入 Bootloader", MessageBoxButtons.YesNo, MessageBoxIcon.Exclamation) != DialogResult.Yes)
 		{
@@ -292,7 +350,11 @@ internal sealed class MainForm : Form
 		try
 		{
 			UsbDeviceFinder.SendDfuDetach(deviceEntry.Path);
-			SetStatus("命令已发送。设备正在重启并切换到 STM32 Bootloader；此工具不负责固件烧录。", isError: false);
+			bool entered = await Task.Run(() => UsbDeviceFinder.WaitForBootloader());
+			RefreshDevices();
+			SetStatus(entered
+				? "设备已进入 STM32 Bootloader，可以刷写固件。"
+				: "命令已发送，但未检测到 STM32 Bootloader。请重新插拔设备后点击“刷新”。", !entered);
 		}
 		catch (Win32Exception ex) when (ex.NativeErrorCode == 31)
 		{
@@ -306,6 +368,26 @@ internal sealed class MainForm : Form
 		{
 			_refresh.Enabled = true;
 			_enterBootloader.Enabled = _devices.SelectedItem != null;
+		}
+	}
+
+	private void SetConnectionStatus(int bootloaderCount, int canableCount)
+	{
+		if (bootloaderCount > 0 && canableCount == 0)
+		{
+			_connection.Text = "当前连接：STM32 Bootloader (VID_0483&PID_DF11)";
+		}
+		else if (canableCount > 0 && bootloaderCount == 0)
+		{
+			_connection.Text = "当前连接：CANable-MKS 正常固件 (VID_1D50&PID_606F)";
+		}
+		else if (bootloaderCount > 0 && canableCount > 0)
+		{
+			_connection.Text = "当前连接：CANable-MKS 正常固件 / STM32 Bootloader";
+		}
+		else
+		{
+			_connection.Text = "当前连接：未检测到设备";
 		}
 	}
 

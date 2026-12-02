@@ -5,6 +5,9 @@ using System.Diagnostics;
 using System.IO;
 using System.Linq;
 using System.Runtime.InteropServices;
+using System.Text;
+using System.Text.RegularExpressions;
+using System.Threading;
 using System.Threading.Tasks;
 using Microsoft.Win32.SafeHandles;
 
@@ -54,6 +57,8 @@ internal static class UsbDeviceFinder
 
 	private static readonly Guid Stm32BootloaderInterfaceGuid = new Guid("01105872-bf45-43be-8b67-3c0f2b8cf0d9");
 
+	private static readonly Regex ProgressRegex = new Regex(@"\b(100|[1-9]?\d)\s*%", RegexOptions.Compiled);
+
 	private const string DfuInterfacePathToken = "&MI_01";
 
 	private const string CanableDeviceId = "VID_1D50&PID_606F";
@@ -86,6 +91,34 @@ internal static class UsbDeviceFinder
 	public static IReadOnlyList<DeviceEntry> FindStm32BootloaderDevices()
 	{
 		return FindInterfacePaths(Stm32BootloaderInterfaceGuid, (string path) => path.IndexOf("VID_0483&PID_DF11", StringComparison.OrdinalIgnoreCase) >= 0).Select((string path, int index) => new DeviceEntry($"STM32 Bootloader ({index + 1})", path)).ToArray();
+	}
+
+	public static bool WaitForBootloader(int timeoutMs = 5000)
+	{
+		var stopwatch = Stopwatch.StartNew();
+		while (stopwatch.ElapsedMilliseconds < timeoutMs)
+		{
+			if (FindStm32BootloaderDevices().Count > 0)
+			{
+				return true;
+			}
+			Thread.Sleep(250);
+		}
+		return false;
+	}
+
+	public static bool WaitForCanableApplication(int timeoutMs = 5000)
+	{
+		var stopwatch = Stopwatch.StartNew();
+		while (stopwatch.ElapsedMilliseconds < timeoutMs)
+		{
+			if (FindCanableDevices().Count > 0)
+			{
+				return true;
+			}
+			Thread.Sleep(250);
+		}
+		return false;
 	}
 
 	public static void SendDfuDetach(string devicePath)
@@ -145,7 +178,7 @@ internal static class UsbDeviceFinder
 		RunCubeProgrammer("-c port=usb1 -g 0x08000000", "GO");
 	}
 
-	public static void FlashFirmwareWithCubeProgrammer(string firmwarePath)
+	public static void FlashFirmwareWithCubeProgrammer(string firmwarePath, IProgress<int> progress)
 	{
 		string text = Path.GetExtension(firmwarePath).ToLowerInvariant();
 		if (!new string[7] { ".bin", ".hex", ".srec", ".s19", ".elf", ".stm32", ".tsv" }.Contains(text, StringComparer.Ordinal))
@@ -153,16 +186,18 @@ internal static class UsbDeviceFinder
 			throw new InvalidOperationException("不支持的固件格式：" + text);
 		}
 		string text2 = ((text == ".bin") ? " 0x08000000" : string.Empty);
-		RunCubeProgrammer("-c port=usb1 -d " + QuoteArgument(firmwarePath) + text2 + " -v", "固件刷写和校验");
+		RunCubeProgrammer("-c port=usb1 -d " + QuoteArgument(firmwarePath) + text2 + " -v", "固件刷写和校验", progress);
 	}
 
-	private static void RunCubeProgrammer(string arguments, string operation)
+	private static void RunCubeProgrammer(string arguments, string operation, IProgress<int> progress = null)
 	{
 		string text = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles), "STMicroelectronics", "STM32Cube", "STM32CubeProgrammer", "bin", "STM32_Programmer_CLI.exe");
 		if (!File.Exists(text))
 		{
 			throw new FileNotFoundException("未找到 STM32CubeProgrammer CLI，请安装 STM32CubeProgrammer。", text);
 		}
+		var output = new StringBuilder();
+		var error = new StringBuilder();
 		using Process process = Process.Start(new ProcessStartInfo
 		{
 			FileName = text,
@@ -172,14 +207,58 @@ internal static class UsbDeviceFinder
 			RedirectStandardOutput = true,
 			RedirectStandardError = true
 		}) ?? throw new InvalidOperationException("无法启动 STM32CubeProgrammer CLI。");
-		Task<string> task = process.StandardOutput.ReadToEndAsync();
-		Task<string> task2 = process.StandardError.ReadToEndAsync();
+		process.OutputDataReceived += (_, e) =>
+		{
+			if (e.Data == null)
+			{
+				return;
+			}
+			output.AppendLine(e.Data);
+			if (progress != null && TryParseProgress(e.Data, out int percent))
+			{
+				progress.Report(percent);
+			}
+		};
+		process.ErrorDataReceived += (_, e) =>
+		{
+			if (e.Data != null)
+			{
+				error.AppendLine(e.Data);
+			}
+		};
+		process.BeginOutputReadLine();
+		process.BeginErrorReadLine();
 		process.WaitForExit();
+		process.WaitForExit(1000);
+		if (progress != null && process.ExitCode == 0)
+		{
+			progress.Report(100);
+		}
 		if (process.ExitCode != 0)
 		{
-			string text2 = (task.Result + Environment.NewLine + task2.Result).Trim();
-			throw new InvalidOperationException($"STM32CubeProgrammer {operation} 失败（退出码 {process.ExitCode}）。{Environment.NewLine}{text2}");
+			string details = (output.ToString() + Environment.NewLine + error.ToString()).Trim();
+			throw new InvalidOperationException($"STM32CubeProgrammer {operation} 失败（退出码 {process.ExitCode}）。{Environment.NewLine}{details}");
 		}
+	}
+
+	private static bool TryParseProgress(string line, out int percent)
+	{
+		percent = 0;
+		if (string.IsNullOrWhiteSpace(line) || line.IndexOf('%') < 0)
+		{
+			return false;
+		}
+		MatchCollection matches = ProgressRegex.Matches(line);
+		int best = -1;
+		foreach (Match match in matches)
+		{
+			if (int.TryParse(match.Groups[1].Value, out int value) && value >= 0 && value <= 100 && value > best)
+			{
+				best = value;
+			}
+		}
+		percent = best;
+		return best >= 0;
 	}
 
 	private static string QuoteArgument(string value)
